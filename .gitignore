@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+.Python
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+
+# Logs and local artifacts
+*.log
+output/
+
+# Environment and credentials
+.env
+.env.*
+*.pem
+*.key
