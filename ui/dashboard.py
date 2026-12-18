@@ -352,6 +352,8 @@ class BrowserEvidenceApp(tk.Tk):
                 )
 
     def _clear_main(self) -> None:
+        # Unbind any global mousewheel listener from previous scrollable steps
+        self.unbind_all("<MouseWheel>")
         for widget in self.main_area.winfo_children():
             widget.destroy()
 
@@ -758,11 +760,11 @@ class BrowserEvidenceApp(tk.Tk):
             self.after(0, lambda: self.show_step(2))
 
     # ------------------------------------------------------------------
-    # STEP 4: BROWSERS FOUND
+    # STEP 4: BROWSERS FOUND (Scrollable list + pinned bottom nav)
     # ------------------------------------------------------------------
     def _render_step_browsers_found(self) -> None:
         t = self.t
-        wrap = tk.Frame(self.main_area, bg=t["CONTENT_BG"], padx=56, pady=36)
+        wrap = tk.Frame(self.main_area, bg=t["CONTENT_BG"], padx=56, pady=28)
         wrap.pack(fill="both", expand=True)
 
         count = len(self.discovered_browsers)
@@ -781,10 +783,61 @@ class BrowserEvidenceApp(tk.Tk):
             fg=t["TEXT_MUTED"],
             font=("Segoe UI", 10),
             anchor="w",
-        ).pack(fill="x", pady=(4, 18))
+        ).pack(fill="x", pady=(4, 14))
 
-        list_frame = tk.Frame(wrap, bg=t["CONTENT_BG"])
-        list_frame.pack(fill="both", expand=True)
+        # 1. Pack navigation bar FIRST so it is ALWAYS visible at the bottom
+        nav = tk.Frame(wrap, bg=t["CONTENT_BG"])
+        nav.pack(side="bottom", fill="x", pady=(14, 0))
+        self._make_button(
+            nav,
+            text="Back",
+            command=lambda: self.show_step(2),
+            bg=t["CARD_BG"],
+            fg=t["TEXT_DARK"],
+            font=("Segoe UI", 10),
+            padx=18,
+            pady=9,
+            border_color=t["BORDER"],
+        ).pack(side="left")
+        self._make_button(
+            nav,
+            text="Copy safely & analyze",
+            command=self._run_acquire_and_analyze,
+            bg=t["PRIMARY"],
+            fg="#ffffff",
+            font=("Segoe UI", 10, "bold"),
+            padx=22,
+            pady=10,
+            hover_bg=t["PRIMARY_HOVER"],
+        ).pack(side="right")
+
+        # 2. Scrollable container for the browser cards
+        scroll_container = tk.Frame(wrap, bg=t["CONTENT_BG"])
+        scroll_container.pack(fill="both", expand=True)
+
+        canvas = tk.Canvas(scroll_container, bg=t["CONTENT_BG"], highlightthickness=0)
+        scrollbar = ttk.Scrollbar(scroll_container, orient="vertical", command=canvas.yview)
+        list_frame = tk.Frame(canvas, bg=t["CONTENT_BG"])
+
+        list_frame.bind(
+            "<Configure>",
+            lambda _e: canvas.configure(scrollregion=canvas.bbox("all")),
+        )
+        canvas_window = canvas.create_window((0, 0), window=list_frame, anchor="nw")
+        canvas.bind(
+            "<Configure>",
+            lambda e: canvas.itemconfig(canvas_window, width=e.width),
+        )
+        canvas.configure(yscrollcommand=scrollbar.set)
+
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+        # Support mouse wheel scrolling
+        canvas.bind_all(
+            "<MouseWheel>",
+            lambda e: canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"),
+        )
 
         self.selected_browser_vars = {}
         if not self.discovered_browsers:
@@ -869,32 +922,9 @@ class BrowserEvidenceApp(tk.Tk):
                         fg=t["TEXT_MUTED"],
                         font=("Segoe UI", 9),
                         anchor="w",
+                        wraplength=720,
+                        justify="left",
                     ).pack(fill="x", padx=26, pady=(2, 0))
-
-        nav = tk.Frame(wrap, bg=t["CONTENT_BG"])
-        nav.pack(side="bottom", fill="x", pady=(16, 0))
-        self._make_button(
-            nav,
-            text="Back",
-            command=lambda: self.show_step(2),
-            bg=t["CARD_BG"],
-            fg=t["TEXT_DARK"],
-            font=("Segoe UI", 10),
-            padx=18,
-            pady=9,
-            border_color=t["BORDER"],
-        ).pack(side="left")
-        self._make_button(
-            nav,
-            text="Copy safely & analyze",
-            command=self._run_acquire_and_analyze,
-            bg=t["PRIMARY"],
-            fg="#ffffff",
-            font=("Segoe UI", 10, "bold"),
-            padx=22,
-            pady=10,
-            hover_bg=t["PRIMARY_HOVER"],
-        ).pack(side="right")
 
     def _run_acquire_and_analyze(self) -> None:
         selected = [
