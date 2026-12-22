@@ -2,18 +2,28 @@ import datetime
 import json
 import sqlite3
 from pathlib import Path
-from typing import Dict, Any, List
+from typing import Any, Dict, List, Optional
 
 WEBKIT_EPOCH = datetime.datetime(1601, 1, 1, tzinfo=datetime.timezone.utc)
 
+SESSION_COOKIE_HINTS = (
+    "session", "sess", "sid", "jsessionid", "phpsessid",
+    "aspsessionid", "auth", "token", "csrf", "xsrf", "jwt",
+)
 
-def _webkit_to_utc(microseconds: int | None) -> str | None:
+
+def _webkit_to_utc(microseconds: Optional[int]) -> Optional[str]:
     if not microseconds:
         return None
     try:
         return (WEBKIT_EPOCH + datetime.timedelta(microseconds=int(microseconds))).isoformat()
     except (OverflowError, ValueError):
         return None
+
+
+def _is_likely_session_id(cookie_name: str) -> bool:
+    low = (cookie_name or "").lower()
+    return any(hint in low for hint in SESSION_COOKIE_HINTS)
 
 
 def _envelope(
@@ -24,7 +34,7 @@ def _envelope(
     profile_path: str,
     artefact_type: str,
     source_file: str,
-    timestamp_utc: str | None,
+    timestamp_utc: Optional[str],
     record_data: Dict[str, Any],
     source_sha256: str,
 ) -> Dict[str, Any]:
@@ -57,30 +67,75 @@ def parse_chromium_history(
     conn = sqlite3.connect(f"file:{acquired_db_path}?mode=ro", uri=True)
     try:
         cur = conn.cursor()
-        cur.execute(
-            """
-            SELECT url, title, visit_count, last_visit_time
-            FROM urls
-            ORDER BY last_visit_time DESC
-            LIMIT ?
-            """,
-            (limit,),
-        )
-        for url, title, visit_count, last_visit_time in cur.fetchall():
-            ts_utc = _webkit_to_utc(last_visit_time)
-            records.append(
-                _envelope(
-                    case_id, browser, browser_version, profile_name, profile_path,
-                    "history", "History", ts_utc,
-                    {
-                        "url": url,
-                        "title": title,
-                        "visit_count": visit_count,
-                        "original_last_visit_time": last_visit_time,
-                    },
-                    source_sha256,
-                )
+        # Try redirect-aware query using visits.from_visit chain
+        try:
+            cur.execute(
+                """
+                SELECT
+                    u.url,
+                    u.title,
+                    u.visit_count,
+                    v.visit_time,
+                    u_from.url AS from_url,
+                    v.transition
+                FROM visits v
+                JOIN urls u ON v.url = u.id
+                LEFT JOIN visits v_from ON v.from_visit = v_from.id
+                LEFT JOIN urls u_from ON v_from.url = u_from.id
+                ORDER BY v.visit_time DESC
+                LIMIT ?
+                """,
+                (limit,),
             )
+            for url, title, visit_count, visit_time, from_url, transition in cur.fetchall():
+                ts_utc = _webkit_to_utc(visit_time)
+                is_redirect = bool(from_url and from_url != url)
+                records.append(
+                    _envelope(
+                        case_id, browser, browser_version, profile_name, profile_path,
+                        "history", "History", ts_utc,
+                        {
+                            "url": url,
+                            "title": title,
+                            "visit_count": visit_count,
+                            "original_last_visit_time": visit_time,
+                            "original_url": from_url if is_redirect else url,
+                            "redirect_url": url if is_redirect else "",
+                            "is_redirect": is_redirect,
+                            "transition": transition,
+                        },
+                        source_sha256,
+                    )
+                )
+        except sqlite3.Error:
+            # Fallback if visits table is unavailable
+            cur.execute(
+                """
+                SELECT url, title, visit_count, last_visit_time
+                FROM urls
+                ORDER BY last_visit_time DESC
+                LIMIT ?
+                """,
+                (limit,),
+            )
+            for url, title, visit_count, last_visit_time in cur.fetchall():
+                ts_utc = _webkit_to_utc(last_visit_time)
+                records.append(
+                    _envelope(
+                        case_id, browser, browser_version, profile_name, profile_path,
+                        "history", "History", ts_utc,
+                        {
+                            "url": url,
+                            "title": title,
+                            "visit_count": visit_count,
+                            "original_last_visit_time": last_visit_time,
+                            "original_url": url,
+                            "redirect_url": "",
+                            "is_redirect": False,
+                        },
+                        source_sha256,
+                    )
+                )
     finally:
         conn.close()
     return records
@@ -182,7 +237,7 @@ def parse_chromium_cookies_metadata(
     source_sha256: str,
     limit: int = 500,
 ) -> List[Dict[str, Any]]:
-    """Metadata-only cookie parser. Never selects or exports cookie values."""
+    """Metadata-only cookie & session ID parser. Never selects or exports cookie values."""
     records: List[Dict[str, Any]] = []
     conn = sqlite3.connect(f"file:{acquired_db_path}?mode=ro", uri=True)
     try:
@@ -198,6 +253,7 @@ def parse_chromium_cookies_metadata(
         )
         for host_key, name, path, creation_utc, expires_utc, last_access_utc, is_secure, is_httponly in cur.fetchall():
             ts_utc = _webkit_to_utc(last_access_utc)
+            is_session_cookie = not bool(expires_utc)
             records.append(
                 _envelope(
                     case_id, browser, browser_version, profile_name, profile_path,
@@ -210,6 +266,8 @@ def parse_chromium_cookies_metadata(
                         "expires_utc": _webkit_to_utc(expires_utc),
                         "is_secure": bool(is_secure),
                         "is_httponly": bool(is_httponly),
+                        "is_session_cookie": is_session_cookie,
+                        "is_likely_session_id": _is_likely_session_id(name),
                     },
                     source_sha256,
                 )

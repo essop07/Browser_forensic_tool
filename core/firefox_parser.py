@@ -1,9 +1,14 @@
 import datetime
 import sqlite3
-from typing import Dict, Any, List
+from typing import Any, Dict, List, Optional
+
+SESSION_COOKIE_HINTS = (
+    "session", "sess", "sid", "jsessionid", "phpsessid",
+    "aspsessionid", "auth", "token", "csrf", "xsrf", "jwt",
+)
 
 
-def _prtime_to_utc(microseconds: int | None) -> str | None:
+def _prtime_to_utc(microseconds: Optional[int]) -> Optional[str]:
     if not microseconds:
         return None
     try:
@@ -14,6 +19,11 @@ def _prtime_to_utc(microseconds: int | None) -> str | None:
         return None
 
 
+def _is_likely_session_id(cookie_name: str) -> bool:
+    low = (cookie_name or "").lower()
+    return any(hint in low for hint in SESSION_COOKIE_HINTS)
+
+
 def _envelope(
     case_id: str,
     browser: str,
@@ -22,7 +32,7 @@ def _envelope(
     profile_path: str,
     artefact_type: str,
     source_file: str,
-    timestamp_utc: str | None,
+    timestamp_utc: Optional[str],
     record_data: Dict[str, Any],
     source_sha256: str,
 ) -> Dict[str, Any]:
@@ -55,31 +65,75 @@ def parse_firefox_history(
     conn = sqlite3.connect(f"file:{acquired_db_path}?mode=ro", uri=True)
     try:
         cur = conn.cursor()
-        cur.execute(
-            """
-            SELECT url, title, visit_count, last_visit_date
-            FROM moz_places
-            WHERE last_visit_date IS NOT NULL
-            ORDER BY last_visit_date DESC
-            LIMIT ?
-            """,
-            (limit,),
-        )
-        for url, title, visit_count, last_visit_date in cur.fetchall():
-            ts_utc = _prtime_to_utc(last_visit_date)
-            records.append(
-                _envelope(
-                    case_id, browser, browser_version, profile_name, profile_path,
-                    "history", "places.sqlite", ts_utc,
-                    {
-                        "url": url,
-                        "title": title,
-                        "visit_count": visit_count,
-                        "original_last_visit_date": last_visit_date,
-                    },
-                    source_sha256,
-                )
+        try:
+            cur.execute(
+                """
+                SELECT
+                    p.url,
+                    p.title,
+                    p.visit_count,
+                    v.visit_date,
+                    p_from.url AS from_url,
+                    v.visit_type
+                FROM moz_historyvisits v
+                JOIN moz_places p ON v.place_id = p.id
+                LEFT JOIN moz_historyvisits v_from ON v.from_visit = v_from.id
+                LEFT JOIN moz_places p_from ON v_from.place_id = p_from.id
+                WHERE v.visit_date IS NOT NULL
+                ORDER BY v.visit_date DESC
+                LIMIT ?
+                """,
+                (limit,),
             )
+            for url, title, visit_count, visit_date, from_url, visit_type in cur.fetchall():
+                ts_utc = _prtime_to_utc(visit_date)
+                is_redirect = bool(from_url and from_url != url) or visit_type in (5, 6)
+                records.append(
+                    _envelope(
+                        case_id, browser, browser_version, profile_name, profile_path,
+                        "history", "places.sqlite", ts_utc,
+                        {
+                            "url": url,
+                            "title": title,
+                            "visit_count": visit_count,
+                            "original_last_visit_date": visit_date,
+                            "original_url": from_url if from_url else url,
+                            "redirect_url": url if is_redirect else "",
+                            "is_redirect": is_redirect,
+                            "visit_type": visit_type,
+                        },
+                        source_sha256,
+                    )
+                )
+        except sqlite3.Error:
+            cur.execute(
+                """
+                SELECT url, title, visit_count, last_visit_date
+                FROM moz_places
+                WHERE last_visit_date IS NOT NULL
+                ORDER BY last_visit_date DESC
+                LIMIT ?
+                """,
+                (limit,),
+            )
+            for url, title, visit_count, last_visit_date in cur.fetchall():
+                ts_utc = _prtime_to_utc(last_visit_date)
+                records.append(
+                    _envelope(
+                        case_id, browser, browser_version, profile_name, profile_path,
+                        "history", "places.sqlite", ts_utc,
+                        {
+                            "url": url,
+                            "title": title,
+                            "visit_count": visit_count,
+                            "original_last_visit_date": last_visit_date,
+                            "original_url": url,
+                            "redirect_url": "",
+                            "is_redirect": False,
+                        },
+                        source_sha256,
+                    )
+                )
     finally:
         conn.close()
     return records
@@ -182,7 +236,7 @@ def parse_firefox_cookies_metadata(
     source_sha256: str,
     limit: int = 500,
 ) -> List[Dict[str, Any]]:
-    """Metadata-only cookie parser. Never selects or exports cookie values."""
+    """Metadata-only cookie & session ID parser. Never selects or exports cookie values."""
     records: List[Dict[str, Any]] = []
     conn = sqlite3.connect(f"file:{acquired_db_path}?mode=ro", uri=True)
     try:
@@ -198,6 +252,7 @@ def parse_firefox_cookies_metadata(
         )
         for host, name, path, creation_time, expiry, last_accessed, is_secure, is_httponly in cur.fetchall():
             ts_utc = _prtime_to_utc(last_accessed)
+            is_session_cookie = not bool(expiry)
             records.append(
                 _envelope(
                     case_id, browser, browser_version, profile_name, profile_path,
@@ -210,6 +265,8 @@ def parse_firefox_cookies_metadata(
                         "expiry_epoch": expiry,
                         "is_secure": bool(is_secure),
                         "is_httponly": bool(is_httponly),
+                        "is_session_cookie": is_session_cookie,
+                        "is_likely_session_id": _is_likely_session_id(name),
                     },
                     source_sha256,
                 )
